@@ -11,13 +11,14 @@ from scipy.signal import correlate, butter, filtfilt
 # ── Configuration ─────────────────────────────────────────────────────────────
 
 AUDIO_FILE = "audio.m4a"
-AUDIO_START_TIME = None
-# AUDIO_START_TIME = "2026:04:30 23:32:40Z"
+# AUDIO_START_TIME = None
+AUDIO_START_TIME = "2026:09:30 03:49:00Z"
 
 VIDEO_FOLDER = "videos"
 
-AUDIO_WINDOW = 30  # seconds either side to attempt match
+AUDIO_WINDOW = 1000  # seconds either side to attempt match
 SHOW_SECS = 60  # Amount of audio data to use from video (starts from beginning of video)
+MIN_CONFIDENCE = 10  # warn below this
 
 # DETERMINED AUTOMATICALLY
 # rough_offset = 2770  # best guess of video offset in seconds
@@ -63,15 +64,25 @@ def get_audio_segments(video_path, rough_offset):
     audio_window_min = rough_offset - AUDIO_WINDOW
     audio_window_max = rough_offset + SHOW_SECS + AUDIO_WINDOW
     audio_extract_duration = audio_window_max - audio_window_min
+    extract_start = max(0, audio_window_min)
+    if audio_window_max <= 0:
+        raise ValueError("Video is outside the recording, check AUDIO_START_TIME")
 
     os.makedirs("processing_output", exist_ok=True)
     extract_audio(video_path, "processing_output/video_audio.wav", duration_sec=SHOW_SECS)
     extract_audio(AUDIO_FILE, "processing_output/headset_audio.wav",
-                  start_sec=max(0, audio_window_min),
-                  duration_sec=audio_extract_duration)
+                  start_sec=extract_start,
+                  duration_sec=audio_window_max - extract_start)
 
     rate_v, v_raw = load_wav("processing_output/video_audio.wav")
     rate_h, h_raw = load_wav("processing_output/headset_audio.wav")
+    if h_raw.size == 0:
+        raise ValueError("Video is outside the recording, check AUDIO_START_TIME")
+
+    # Pad with silence wherever the window falls outside the recording, so sample 0 is always audio_window_min
+    lead = int(round((extract_start - audio_window_min) * rate_h))
+    tail = max(0, int(round(audio_extract_duration * rate_h)) - lead - h_raw.size)
+    h_raw = np.pad(h_raw, (lead, tail))
 
     # High-pass both waves
     v_clean = normalize(highpass(v_raw, rate_v, cutoff=300))
@@ -86,6 +97,13 @@ def get_creation_date(filepath):
         capture_output=True,
         text=True
     ).stdout.strip()
+
+
+def parse_date(value, source):
+    """Parse an exiftool date ending in Z or a UTC offset like +13:00."""
+    if not value:
+        raise ValueError(f"No CreationDate found in '{source}'")
+    return datetime.strptime(value, "%Y:%m:%d %H:%M:%S%z")
 
 
 def parse_duration(s):
@@ -118,16 +136,18 @@ def normalize(data):
 def find_offset_filtered(v_clean, h_clean, rate, rough_offset, window):
     """Run correlation on the filtered/normalized arrays you already have"""
 
-    # Use only the first 60s of video audio for speed
-    v_seg = v_clean[:rate * 60]
+    # Use only the first SHOW_SECS of video audio for speed
+    v_seg = v_clean[:rate * SHOW_SECS]
 
     # Correlate
     correlation: np.ndarray = correlate(h_clean, v_seg, mode="valid")
     lag = np.argmax(np.abs(correlation))
     offset_seconds = (rough_offset - window) + (lag / rate)
 
-    peak = np.max(np.abs(correlation))
-    noise = np.mean(np.abs(correlation))
+    magnitude = np.abs(correlation)
+    peak = np.max(magnitude)
+    # Skip the padded silence, it would drag the mean down and inflate confidence
+    noise = np.mean(magnitude[magnitude > peak * 1e-9])
     confidence = peak / noise
 
     return offset_seconds, confidence, correlation, lag, rate, peak
@@ -204,7 +224,7 @@ def process_video(video_path, audio_start_datetime):
     print(f"Processing: {video_path}")
 
     video_start_time = get_creation_date(video_path)
-    video_start_datetime = datetime.strptime(video_start_time, "%Y:%m:%d %H:%M:%SZ")
+    video_start_datetime = parse_date(video_start_time, video_path)
     rough_offset = (video_start_datetime - audio_start_datetime).total_seconds()
     print(f"Rough offset: {rough_offset:.3f} seconds, {video_start_time} - {audio_start_datetime}")
 
@@ -216,7 +236,9 @@ def process_video(video_path, audio_start_datetime):
     )
     print(f"Exact offset : {offset:.3f} seconds")
     print(f"Confidence   : {confidence:.1f}x")
-    plot_correlation(corr, lag, rate_v, offset, peak, rough_offset)
+    if not confidence >= MIN_CONFIDENCE:
+        print("WARNING: low confidence, the recording is probably out of sync in this video")
+    # plot_correlation(corr, lag, rate_v, offset, peak, rough_offset)
     merge_audio_video(video_path, AUDIO_FILE, offset)
 
 
@@ -225,9 +247,20 @@ def merge_audio_video(video_path, audio_file, offset):
     filename = os.path.splitext(os.path.basename(video_path))[0]
     output_path = f"output/{filename}_merged.mp4"
 
-    padding_input = input("Padding before/after video (e.g. 30s, 2m, 1m30s) [default: 0]: ").strip()
-    padding_secs = parse_duration(padding_input) if padding_input else 0
+    while True:
+        padding_input = input("Padding before/after video (e.g. 30s, 2m, 1m30s) [default: 0]: ").strip()
+        try:
+            padding_secs = parse_duration(padding_input) if padding_input else 0
+            break
+        except ValueError as e:
+            print(e)
     print(f"Padding: {padding_secs}s")
+
+    # Recording audio starts padding_secs before the video. If that is before the recording began,
+    # ffmpeg cannot seek backwards, so delay the recording by the missing amount instead
+    audio_start = offset - padding_secs
+    audio_input = ["-ss", str(max(0, audio_start)), "-i", audio_file]
+    rec_delay = f"adelay={max(0, round(-audio_start * 1000))}:all=1"
 
     if padding_secs != 0:
         duration = float(subprocess.run(
@@ -236,22 +269,21 @@ def merge_audio_video(video_path, audio_file, offset):
             capture_output=True, text=True
         ).stdout.strip())
         padded_duration = duration + padding_secs * 2
-        audio_start = offset - padding_secs  # start recording audio padding_secs before video
 
         cmd = [
             "ffmpeg", "-y",
             "-i", video_path,  # input 0: video (with its own audio)
-            "-ss", str(audio_start), "-i", audio_file,  # input 1: recording, starting early
+            *audio_input,  # input 1: recording, starting early
             "-filter_complex",
             # Pad video stream with black before/after
             f"[0:v]tpad=start_duration={padding_secs}:stop_duration={padding_secs}:color=black[v_out];"
             # Pad video audio with silence before/after to match black screen
-            f"[0:a]adelay={padding_secs * 1000}|{padding_secs * 1000},apad=whole_dur={padded_duration}[a_video];"
-            # Recording audio is already starting padding_secs early so no delay needed
-            f"[1:a]volume=1.0,apad=whole_dur={padded_duration}[a_rec];"
+            f"[0:a]adelay={padding_secs * 1000}:all=1,apad=whole_dur={padded_duration}[a_video];"
+            # Recording is only delayed if it started after the padded video does
+            f"[1:a]{rec_delay},volume=1.0,apad=whole_dur={padded_duration}[a_rec];"
             # Mix: video audio at 30%, recording at full
             "[a_video]volume=0.3[a_video_quiet];"
-            "[a_video_quiet][a_rec]amix=inputs=2:duration=longest[a_out]",
+            "[a_video_quiet][a_rec]amix=inputs=2:duration=longest:normalize=0[a_out]",
             "-map", "[v_out]",
             "-map", "[a_out]",
             "-t", str(padded_duration),
@@ -264,9 +296,10 @@ def merge_audio_video(video_path, audio_file, offset):
         cmd = [
             "ffmpeg", "-y",
             "-i", video_path,
-            "-ss", str(offset), "-i", audio_file,
+            *audio_input,
             "-filter_complex",
-            "[0:a]volume=0.3[a_video];[a_video][1:a]amix=inputs=2:duration=first[a_out]",
+            f"[0:a]volume=0.3[a_video];[1:a]{rec_delay}[a_rec];"
+            "[a_video][a_rec]amix=inputs=2:duration=first:normalize=0[a_out]",
             "-map", "0:v",
             "-map", "[a_out]",
             "-c:v", "copy",
@@ -294,8 +327,10 @@ def copy_metadata(input_path, output_path):
         print(f"Changing value {prop}")
         subprocess.run(
             ["powershell", "-Command",
-             f"Set-ItemProperty -LiteralPath '{output_full_path}' -Name {prop} "
-             f"-Value (Get-Item -LiteralPath '{input_full_path}').{prop}"],
+             f"Set-ItemProperty -LiteralPath $env:WS_OUTPUT -Name {prop} "
+             f"-Value (Get-Item -LiteralPath $env:WS_INPUT).{prop}"],
+            # Paths go through the environment so quotes in filenames cannot break the command
+            env={**os.environ, "WS_INPUT": input_full_path, "WS_OUTPUT": output_full_path},
             check=True
         )
 
@@ -304,14 +339,25 @@ def main():
     assert os.path.exists(VIDEO_FOLDER), f"Folder '{VIDEO_FOLDER}' does not exist"
 
     audio_start_time = AUDIO_START_TIME or get_creation_date(AUDIO_FILE)
-    audio_start_datetime = datetime.strptime(audio_start_time, "%Y:%m:%d %H:%M:%SZ")
+    audio_start_datetime = parse_date(audio_start_time, AUDIO_FILE)
 
     VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi"}
+    failed = []
     for filename in os.listdir(VIDEO_FOLDER):
         ext = os.path.splitext(filename)[1].lower()
         if ext not in VIDEO_EXTENSIONS:
             continue
-        process_video(os.path.join(VIDEO_FOLDER, filename), audio_start_datetime)
+        try:
+            process_video(os.path.join(VIDEO_FOLDER, filename), audio_start_datetime)
+        except (ValueError, OSError, subprocess.CalledProcessError) as e:
+            stderr = getattr(e, "stderr", None)
+            print(f"FAILED: {filename}: {e}")
+            if stderr:
+                print(stderr.decode(errors="replace")[-500:] if isinstance(stderr, bytes) else stderr[-500:])
+            failed.append(filename)
+
+    if failed:
+        raise SystemExit(f"Failed videos: {', '.join(failed)}")
 
 
 if __name__ == "__main__":

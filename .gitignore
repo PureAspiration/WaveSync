@@ -1,4 +1,6 @@
 .idea/
+videos/
+audio.m4a
 processing_output/
 output/
 Pipfile
