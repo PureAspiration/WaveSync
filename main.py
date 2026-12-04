@@ -242,6 +242,12 @@ def process_video(video_path, audio_start_datetime):
     merge_audio_video(video_path, AUDIO_FILE, offset)
 
 
+# Left to itself, ffmpeg makes a mono track 3 dB quieter when mixing it with a stereo one. This copies mono to
+# both sides at full volume and leaves stereo unchanged.
+# shortcut: only FL, FR and FC are kept, so use a real downmix if a camera ever records surround sound.
+TO_STEREO = "pan=stereo|FL=FL+FC|FR=FR+FC"
+
+
 def merge_audio_video(video_path, audio_file, offset):
     os.makedirs("output", exist_ok=True)
     filename = os.path.splitext(os.path.basename(video_path))[0]
@@ -278,9 +284,9 @@ def merge_audio_video(video_path, audio_file, offset):
             # Pad video stream with black before/after
             f"[0:v]tpad=start_duration={padding_secs}:stop_duration={padding_secs}:color=black[v_out];"
             # Pad video audio with silence before/after to match black screen
-            f"[0:a]adelay={padding_secs * 1000}:all=1,apad=whole_dur={padded_duration}[a_video];"
+            f"[0:a]{TO_STEREO},adelay={padding_secs * 1000}:all=1,apad=whole_dur={padded_duration}[a_video];"
             # Recording is only delayed if it started after the padded video does
-            f"[1:a]{rec_delay},volume=1.0,apad=whole_dur={padded_duration}[a_rec];"
+            f"[1:a]{TO_STEREO},{rec_delay},volume=1.0,apad=whole_dur={padded_duration}[a_rec];"
             # Mix: video audio at 30%, recording at full
             "[a_video]volume=0.3[a_video_quiet];"
             "[a_video_quiet][a_rec]amix=inputs=2:duration=longest:normalize=0[a_out]",
@@ -298,7 +304,7 @@ def merge_audio_video(video_path, audio_file, offset):
             "-i", video_path,
             *audio_input,
             "-filter_complex",
-            f"[0:a]volume=0.3[a_video];[1:a]{rec_delay}[a_rec];"
+            f"[0:a]{TO_STEREO},volume=0.3[a_video];[1:a]{TO_STEREO},{rec_delay}[a_rec];"
             "[a_video][a_rec]amix=inputs=2:duration=first:normalize=0[a_out]",
             "-map", "0:v",
             "-map", "[a_out]",
