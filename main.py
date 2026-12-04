@@ -17,8 +17,10 @@ AUDIO_START_TIME = "2026:09:30 03:49:00Z"
 
 VIDEO_FOLDER = "videos"
 
-AUDIO_WINDOW = 1000  # seconds either side to attempt match
-SHOW_SECS = 60  # Amount of audio data to use from video (starts from beginning of video)
+AUDIO_WINDOW = 600  # seconds either side to attempt match
+# Seconds of audio to match with, from the start of each video. None uses the whole video, which is the most
+# reliable. A number such as 60 is faster, but a wrong match is then more likely to pass without a warning
+SHOW_SECS = None
 PIECE_SECS = 10  # that audio is matched in pieces of about this length
 LEEWAY_SECS = 0.01  # how far a piece may sit from its expected place
 MIN_CONFIDENCE = 5  # warn if the best place scores less than this many times the average place
@@ -36,10 +38,10 @@ FULL VIDEO FILE                              /-------------------------------|
 
                          <---- Rough offset ---->|          This will vary the audio extract position. 
 AUDIO EXTRACT                       |--------/---|-------------------|------------|
-                                    |<- Window ->|<--- SHOW_SECS --->|<- Window ->|
+                                    |<- Window ->|<-- Video used --->|<- Window ->|
 
 VIDEO EXTRACT                                /-------------------|
-                                             0               SHOW_SECS
+                                             0       whole video, or SHOW_SECS
                                              (always from start of video file)
 Ideally the video extract should be within the audio extract range.
 """
@@ -64,20 +66,22 @@ def load_wav(path):
 
 
 def get_audio_segments(video_path, rough_offset):
+    os.makedirs("processing_output", exist_ok=True)
+    extract_audio(video_path, "processing_output/video_audio.wav", duration_sec=SHOW_SECS)
+    rate_v, v_raw = load_wav("processing_output/video_audio.wav")
+
+    # Sized by the audio actually there, so a limit longer than the video does not widen the search
     audio_window_min = rough_offset - AUDIO_WINDOW
-    audio_window_max = rough_offset + SHOW_SECS + AUDIO_WINDOW
+    audio_window_max = rough_offset + len(v_raw) / rate_v + AUDIO_WINDOW
     audio_extract_duration = audio_window_max - audio_window_min
     extract_start = max(0, audio_window_min)
     if audio_window_max <= 0:
         raise ValueError("Video is outside the recording, check AUDIO_START_TIME")
 
-    os.makedirs("processing_output", exist_ok=True)
-    extract_audio(video_path, "processing_output/video_audio.wav", duration_sec=SHOW_SECS)
     extract_audio(AUDIO_FILE, "processing_output/headset_audio.wav",
                   start_sec=extract_start,
                   duration_sec=audio_window_max - extract_start)
 
-    rate_v, v_raw = load_wav("processing_output/video_audio.wav")
     rate_h, h_raw = load_wav("processing_output/headset_audio.wav")
     if h_raw.size == 0:
         raise ValueError("Video is outside the recording, check AUDIO_START_TIME")
@@ -158,8 +162,10 @@ def find_offset_filtered(v_clean, h_clean, rate, rough_offset, window):
     similarity there. Each piece may sit LEEWAY_SECS early or late, because the camera and the recorder drift
     by a few milliseconds, which would cancel out one long match."""
 
-    # Use only the first SHOW_SECS of video audio for speed
-    v_seg = v_clean[:rate * SHOW_SECS]
+    # All the video audio, unless SHOW_SECS limits it
+    # shortcut: camera and recorder drift about 10 ms in 3 minutes, so on videos much longer than that the later
+    # pieces miss the leeway and add noise; allow for a drift rate if long videos match badly
+    v_seg = v_clean[:rate * SHOW_SECS] if SHOW_SECS else v_clean
     count = max(1, int(len(v_seg) / (PIECE_SECS * rate) + 0.5))
     size = len(v_seg) // count
     pieces = [v_seg[i * size:(i + 1) * size] for i in range(count)]
@@ -205,7 +211,7 @@ def plot_waveforms(v_clean, h_clean, rate_h, audio_window_min, audio_extract_dur
     # Clip audio to ±0.5, so it doesn't visually dominate
     h_display = np.clip(h_clean, -0.5, 0.5)
 
-    time_v = np.linspace(0, SHOW_SECS, len(v_clean))
+    time_v = np.arange(len(v_clean)) / rate_h
     time_h = np.linspace(0, audio_extract_duration, len(h_clean))
 
     fig, axes = plt.subplots(3, 1, figsize=(14, 8))

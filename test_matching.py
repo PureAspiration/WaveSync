@@ -1,7 +1,11 @@
 """Offset matching on made-up noise. Run: python -m unittest"""
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
+from scipy.io import wavfile
 
 import main
 
@@ -57,6 +61,41 @@ class Matching(unittest.TestCase):
         for camera in (self.camera, np.zeros(60 * RATE)):
             _, confidence = find(self.recording, camera)
             self.assertFalse(confidence >= main.MIN_CONFIDENCE, confidence)
+
+
+class VideoAudioUsed(unittest.TestCase):
+    """How much of the video's audio is matched, and so how much of the recording is read. Needs ffmpeg."""
+
+    def lengths(self, show_secs, clip_secs=75):
+        with tempfile.TemporaryDirectory() as folder:
+            before = os.getcwd()
+            os.chdir(folder)
+            try:
+                for name, seconds in (("clip.wav", clip_secs), ("recording.wav", 300)):
+                    wavfile.write(name, 16000, (noise(seconds * 8, 1) * 3000).astype(np.int16))
+                with mock.patch.multiple(main, SHOW_SECS=show_secs, AUDIO_WINDOW=20, AUDIO_FILE="recording.wav"):
+                    rate, _, video, recording, _, _ = main.get_audio_segments("clip.wav", 100)
+            finally:
+                os.chdir(before)
+        return len(video) / rate, len(recording) / rate
+
+    def test_the_whole_clip_is_used_by_default(self):
+        self.assertIsNone(main.SHOW_SECS)
+        self.assertEqual(self.lengths(None), (75, 75 + 2 * 20))
+
+    def test_a_limit_shortens_the_audio_used(self):
+        self.assertEqual(self.lengths(30), (30, 30 + 2 * 20))
+
+    def test_a_limit_longer_than_the_clip_does_not_widen_the_search(self):
+        self.assertEqual(self.lengths(600), (75, 75 + 2 * 20))
+
+    def test_matching_takes_all_the_audio_it_is_given(self):
+        recording = noise(400, 3)
+        camera = noise(90, 1)
+        recording[200 * RATE:230 * RATE] += camera[60 * RATE:]  # only the last 30 s can be heard in both
+        with mock.patch.object(main, "SHOW_SECS", None):
+            offset, _ = find(recording, camera)
+        self.assertAlmostEqual(offset, 140, delta=0.01)
 
 
 if __name__ == "__main__":

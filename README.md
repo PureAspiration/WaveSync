@@ -89,8 +89,8 @@ AUDIO_START_TIME = "2026:04:30 23:32:40Z"     # Recording start time (EXIF forma
 
 VIDEO_FOLDER = "videos"                        # Folder containing your video clips
 
-AUDIO_WINDOW = 30    # Seconds either side of the rough offset to search (increase if timestamps are unreliable)
-SHOW_SECS    = 60    # Seconds of video audio used for correlation (longer = more reliable but slower)
+AUDIO_WINDOW = 600   # Seconds either side of the rough offset to search (increase if timestamps are unreliable)
+SHOW_SECS    = None  # Seconds of video audio to match with. None = the whole video (most reliable)
 ```
 
 ### Getting `AUDIO_START_TIME`
@@ -117,18 +117,22 @@ FULL VIDEO FILE                              /-------------------------------|
 
                          <---- Rough offset ---->|          This will vary the audio extract position. 
 AUDIO EXTRACT                       |--------/---|-------------------|------------|
-                                    |<- Window ->|<--- SHOW_SECS --->|<- Window ->|
+                                    |<- Window ->|<-- Video used --->|<- Window ->|
 
 VIDEO EXTRACT                                /-------------------|
-                                             0               SHOW_SECS
+                                             0       whole video, or SHOW_SECS
                                              (always from start of video file)
 Ideally the video extract should be within the audio extract range.
 ```
 
+By default the whole video's audio is matched. Setting `SHOW_SECS` to a number such as `60` uses only the start
+of each video: several times faster on long videos, but less trustworthy, because a wrong match is then more
+likely to score high enough to pass without a warning.
+
 For each video file:
 
 1. **Rough offset** is calculated from the difference between `AUDIO_START_TIME` and the video's EXIF `CreationDate`.
-2. **Audio extraction** — a `SHOW_SECS` length clip is extracted from the video, and a corresponding window (`rough_offset ± AUDIO_WINDOW + SHOW_SECS`) is extracted from the recording.
+2. **Audio extraction** — the video's audio is extracted (all of it, or the first `SHOW_SECS`), and a corresponding window is extracted from the recording: `AUDIO_WINDOW` either side of the rough offset, plus the length of that audio.
 3. **Filtering** — a 300 Hz high-pass Butterworth filter is applied to both clips to remove low-frequency rumble (engine noise, wind, etc.), then both are peak-normalised.
 4. **Cross-correlation** — the video audio is cut into pieces of about 10 s, and each is compared with every position in the recording. The result is divided by how loud the recording is there, so a loud stretch cannot win just by being loud. The position where the pieces together match best wins; each piece may sit up to 10 ms early or late, because the camera and recorder drift slightly.
 5. **Confidence score** — the best position's score divided by the average score is reported. Below 5× you get a warning. A wrong match can still occasionally score above that, so check the result if the start time or window may be wrong.
