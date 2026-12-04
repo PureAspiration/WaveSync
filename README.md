@@ -130,8 +130,8 @@ For each video file:
 1. **Rough offset** is calculated from the difference between `AUDIO_START_TIME` and the video's EXIF `CreationDate`.
 2. **Audio extraction** — a `SHOW_SECS` length clip is extracted from the video, and a corresponding window (`rough_offset ± AUDIO_WINDOW + SHOW_SECS`) is extracted from the recording.
 3. **Filtering** — a 300 Hz high-pass Butterworth filter is applied to both clips to remove low-frequency rumble (engine noise, wind, etc.), then both are peak-normalised.
-4. **Cross-correlation** — `scipy.signal.correlate` finds the lag that maximises alignment between the two waveforms.
-5. **Confidence score** — the ratio of the correlation peak to the mean is reported. A high score (e.g. 10×+) indicates a reliable match. A low score may mean there's not enough audio detail in the clip.
+4. **Cross-correlation** — the video audio is cut into pieces of about 10 s, and each is compared with every position in the recording. The result is divided by how loud the recording is there, so a loud stretch cannot win just by being loud. The position where the pieces together match best wins; each piece may sit up to 10 ms early or late, because the camera and recorder drift slightly.
+5. **Confidence score** — the best position's score divided by the average score is reported. Below 5× you get a warning. A wrong match can still occasionally score above that, so check the result if the start time or window may be wrong.
 6. **Merge** — `ffmpeg` combines the video with the recording, offset by the calculated value, mixing audio from both sources.
 
 ---
@@ -160,7 +160,7 @@ After correlation, WaveSync saves two plots to `processing_output/`:
 
 **`waveform_comparison.png`** — Visual comparison of the video and recording audio waveforms, and an overlay to manually verify alignment.
 
-**`correlation_peak.png`** — The cross-correlation curve, with the detected peak marked. A sharp, isolated peak indicates high confidence. A flat or noisy curve suggests the two clips don't share enough audio features.
+**`correlation_peak.png`** — The match score at every position, with the detected peak marked. A sharp, isolated peak indicates high confidence. A flat or noisy curve suggests the two clips don't share enough audio features.
 
 You can also uncomment `plot_waveforms(...)` in `process_video()` to display the waveform plot interactively.
 

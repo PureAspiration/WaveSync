@@ -5,7 +5,8 @@ from datetime import datetime
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.io import wavfile
-from scipy.signal import correlate, butter, filtfilt
+from scipy.ndimage import maximum_filter1d
+from scipy.signal import oaconvolve, butter, filtfilt
 
 
 # ── Configuration ─────────────────────────────────────────────────────────────
@@ -18,7 +19,9 @@ VIDEO_FOLDER = "videos"
 
 AUDIO_WINDOW = 1000  # seconds either side to attempt match
 SHOW_SECS = 60  # Amount of audio data to use from video (starts from beginning of video)
-MIN_CONFIDENCE = 10  # warn below this
+PIECE_SECS = 10  # that audio is matched in pieces of about this length
+LEEWAY_SECS = 0.01  # how far a piece may sit from its expected place
+MIN_CONFIDENCE = 5  # warn if the best place scores less than this many times the average place
 
 # DETERMINED AUTOMATICALLY
 # rough_offset = 2770  # best guess of video offset in seconds
@@ -81,12 +84,17 @@ def get_audio_segments(video_path, rough_offset):
 
     # Pad with silence wherever the window falls outside the recording, so sample 0 is always audio_window_min
     lead = int(round((extract_start - audio_window_min) * rate_h))
-    tail = max(0, int(round(audio_extract_duration * rate_h)) - lead - h_raw.size)
+    real = h_raw.size
+    tail = max(0, int(round(audio_extract_duration * rate_h)) - lead - real)
     h_raw = np.pad(h_raw, (lead, tail))
 
     # High-pass both waves
     v_clean = normalize(highpass(v_raw, rate_v, cutoff=300))
-    h_clean = normalize(highpass(h_raw, rate_h, cutoff=300))
+    h_filtered = highpass(h_raw, rate_h, cutoff=300)
+    # The filter rings into the padding. Keep it silent, or matching would judge that faint ringing as real sound
+    h_filtered[:lead] = 0
+    h_filtered[lead + real:] = 0
+    h_clean = normalize(h_filtered)
 
     return rate_v, rate_h, v_clean, h_clean, audio_window_min, audio_extract_duration
 
@@ -133,24 +141,63 @@ def normalize(data):
 
 
 # ── Processing ────────────────────────────────────────────────────────────────
+def similarity(recording, piece, energy):
+    """How alike the piece and the recording are at each position: 0 unrelated, 1 identical.
+
+    Dividing by the recording's energy there stops a loud stretch from winning just by being loud."""
+    piece_energy = np.sum(np.square(piece, dtype=np.float64))
+    if piece_energy == 0:
+        return np.zeros(energy.size)
+    return np.abs(oaconvolve(recording, piece[::-1], mode="valid")) / np.sqrt(energy * piece_energy)
+
+
 def find_offset_filtered(v_clean, h_clean, rate, rough_offset, window):
-    """Run correlation on the filtered/normalized arrays you already have"""
+    """Find where the video starts in the recording, using the filtered arrays you already have.
+
+    The video audio is matched in pieces of about PIECE_SECS, and a position's score is the pieces' average
+    similarity there. Each piece may sit LEEWAY_SECS early or late, because the camera and the recorder drift
+    by a few milliseconds, which would cancel out one long match."""
 
     # Use only the first SHOW_SECS of video audio for speed
     v_seg = v_clean[:rate * SHOW_SECS]
+    count = max(1, int(len(v_seg) / (PIECE_SECS * rate) + 0.5))
+    size = len(v_seg) // count
+    pieces = [v_seg[i * size:(i + 1) * size] for i in range(count)]
+    slack = round(LEEWAY_SECS * rate)
+    lags = len(h_clean) - len(v_seg) + 1
 
-    # Correlate
-    correlation: np.ndarray = correlate(h_clean, v_seg, mode="valid")
-    lag = np.argmax(np.abs(correlation))
-    offset_seconds = (rough_offset - window) + (lag / rate)
+    # Recording energy under a piece, at every position. Silence (and padding) scores 0
+    energy = np.concatenate([[0.0], np.cumsum(np.square(h_clean, dtype=np.float64))])
+    energy = energy[size:] - energy[:-size]
+    energy[energy <= energy.mean() * 1e-6] = np.inf
 
-    magnitude = np.abs(correlation)
-    peak = np.max(magnitude)
-    # Skip the padded silence, it would drag the mean down and inflate confidence
-    noise = np.mean(magnitude[magnitude > peak * 1e-9])
-    confidence = peak / noise
+    scores = np.zeros(lags)
+    for i, piece in enumerate(pieces):
+        nearby = maximum_filter1d(similarity(h_clean, piece, energy), 2 * slack + 1)
+        scores += nearby[i * size:i * size + lags]
+    scores /= count
+    lag = int(np.argmax(scores))
+    peak = scores[lag]
 
-    return offset_seconds, confidence, correlation, lag, rate, peak
+    # Best score over the average one. Skip silence, it would drag the average down and inflate confidence
+    heard = scores[scores > 0]
+    confidence = peak / heard.mean() if heard.size else 0.0
+
+    # The leeway flattens the top of the peak, so take the exact position from the pieces themselves:
+    # their median, counting the ones that match well for more
+    places, weights = [], []
+    for i, piece in enumerate(pieces):
+        low = max(0, lag + i * size - slack)
+        high = min(energy.size - 1, lag + i * size + slack)
+        near = similarity(h_clean[low:high + size], piece, energy[low:high + 1])
+        places.append(low + int(np.argmax(near)) - i * size)
+        weights.append(near.max())
+    order = np.argsort(places)
+    running = np.cumsum(np.array(weights)[order])
+    exact = places[order[np.searchsorted(running, running[-1] / 2)]]
+    offset_seconds = (rough_offset - window) + (exact / rate)
+
+    return offset_seconds, confidence, scores, lag, rate, peak
 
 
 # ── Plot ──────────────────────────────────────────────────────────────────────
@@ -201,10 +248,10 @@ def plot_correlation(corr, lag, rate, offset, peak, rough_offset):
 
     ax.plot(times, np.abs(corr), linewidth=0.5, color="#3a7ee0")
     ax.axvline(lag / rate - AUDIO_WINDOW, color="#e05c3a", linewidth=1.5,
-               label=f"Peak of {round(peak)} at {offset:.3f}s")
-    ax.set_title("Cross-correlation", fontweight="bold", pad=15)
+               label=f"Peak of {peak:.3f} at {offset:.3f}s")
+    ax.set_title("Match score", fontweight="bold", pad=15)
     ax.set_xlabel("Time relative to rough offset (seconds)")
-    ax.set_ylabel("Correlation")
+    ax.set_ylabel("Match score")
     ax.legend()
 
     sec_ax = ax.secondary_xaxis("top", functions=(
