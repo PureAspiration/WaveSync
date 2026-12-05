@@ -13,7 +13,7 @@ from scipy.signal import oaconvolve, butter, filtfilt
 
 AUDIO_FILE = "audio.m4a"
 # AUDIO_START_TIME = None
-AUDIO_START_TIME = "2026:09:30 03:49:00Z"
+AUDIO_START_TIME = "2026:11:27 04:27:00Z"
 
 VIDEO_FOLDER = "videos"
 
