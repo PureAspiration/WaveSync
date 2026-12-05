@@ -63,6 +63,42 @@ class Matching(unittest.TestCase):
             self.assertFalse(confidence >= main.MIN_CONFIDENCE, confidence)
 
 
+class PartsOutOfStep(unittest.TestCase):
+    """Parts of a video that fit somewhere else in the recording than the rest."""
+
+    def apart(self, shift):
+        """Six 10 s pieces of the video are at 100 s of the recording, except shift(i) moves piece i (None omits it)."""
+        camera, recording = noise(60, 1), noise(400, 3)
+        for i in range(6):
+            moved = shift(i)
+            if moved is not None:
+                at = round((100 + 10 * i + moved) * RATE)
+                recording[at:at + 10 * RATE] += camera[10 * RATE * i:10 * RATE * (i + 1)]
+        *_, apart = main.find_offset_filtered(camera, recording, RATE, 0, 0)
+        return [tuple(round(float(value), 2) for value in part) for part in apart]
+
+    def test_the_part_that_fits_elsewhere_is_reported(self):
+        self.assertEqual(self.apart(lambda i: 0.3 if i < 2 else 0), [(0, 20, 100.3)])
+
+    def test_parts_with_different_shifts_stay_apart(self):
+        self.assertEqual(self.apart(lambda i: {1: -0.2, 5: 0.45}.get(i, 0)), [(10, 20, 99.8), (50, 60, 100.45)])
+
+    def test_small_differences_missing_sound_and_a_fitting_video_are_not_reported(self):
+        self.assertEqual(self.apart(lambda i: 0), [])
+        self.assertEqual(self.apart(lambda i: i * 0.006), [], "drift under the smallest shift")
+        self.assertEqual(self.apart(lambda i: None if i == 3 else 0), [], "a piece the recording does not have")
+
+    def test_a_part_less_than_100_ms_from_the_rest_is_not_reported(self):
+        self.assertEqual(self.apart(lambda i: 0.075 if i == 0 else 0), [])
+
+    def test_a_sound_that_also_fits_where_it_should_is_not_reported(self):
+        camera, recording = noise(60, 1), noise(400, 3)
+        recording[100 * RATE:160 * RATE] += camera
+        recording[round(100.3 * RATE):round(110.3 * RATE)] += camera[:10 * RATE]  # a second, equally loud copy
+        *_, apart = main.find_offset_filtered(camera, recording, RATE, 0, 0)
+        self.assertEqual(apart, [])
+
+
 class VideoAudioUsed(unittest.TestCase):
     """How much of the video's audio is matched, and so how much of the recording is read. Needs ffmpeg."""
 

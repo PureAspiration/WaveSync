@@ -24,6 +24,9 @@ SHOW_SECS = None
 PIECE_SECS = 10  # that audio is matched in pieces of about this length
 LEEWAY_SECS = 0.01  # how far a piece may sit from its expected place
 MIN_CONFIDENCE = 5  # warn if the best place scores less than this many times the average place
+SPLIT_SECS = 0.1  # warn about part of a video that fits at least this far from the rest
+# shortcut: a part further than this from the rest goes unreported; widen it if bigger gaps turn up
+SPLIT_REACH_SECS = 5
 
 # DETERMINED AUTOMATICALLY
 # rough_offset = 2770  # best guess of video offset in seconds
@@ -130,6 +133,12 @@ def parse_duration(s):
     return minutes * 60 + seconds
 
 
+def clock(seconds):
+    """A place in the video as m:ss."""
+    minutes, rest = divmod(round(seconds), 60)
+    return f"{minutes}:{rest:02d}"
+
+
 # ── Audio Clean up ────────────────────────────────────────────────────────────
 def highpass(data, rate, cutoff=300):
     """Remove low-frequency rumble (engine drone)"""
@@ -160,7 +169,11 @@ def find_offset_filtered(v_clean, h_clean, rate, rough_offset, window):
 
     The video audio is matched in pieces of about PIECE_SECS, and a position's score is the pieces' average
     similarity there. Each piece may sit LEEWAY_SECS early or late, because the camera and the recorder drift
-    by a few milliseconds, which would cancel out one long match."""
+    by a few milliseconds, which would cancel out one long match.
+
+    The last value returned lists the parts of the video that fit somewhere else than the rest, as
+    (from, to, offset): seconds into the video, and the offset that would suit them. It means the video or the
+    recording has a gap or a jump."""
 
     # All the video audio, unless SHOW_SECS limits it
     # shortcut: camera and recorder drift about 10 ms in 3 minutes, so on videos much longer than that the later
@@ -190,20 +203,41 @@ def find_offset_filtered(v_clean, h_clean, rate, rough_offset, window):
     confidence = peak / heard.mean() if heard.size else 0.0
 
     # The leeway flattens the top of the peak, so take the exact position from the pieces themselves:
-    # their median, counting the ones that match well for more
-    places, weights = [], []
+    # their median, counting the ones that match well for more. Each is also compared SPLIT_REACH_SECS either
+    # side, to see whether it fits somewhere else
+    reach = round(SPLIT_REACH_SECS * rate)
+    places, weights, elsewhere = [], [], []
     for i, piece in enumerate(pieces):
-        low = max(0, lag + i * size - slack)
-        high = min(energy.size - 1, lag + i * size + slack)
-        near = similarity(h_clean[low:high + size], piece, energy[low:high + 1])
-        places.append(low + int(np.argmax(near)) - i * size)
+        expected = lag + i * size
+        low = max(0, expected - reach)
+        high = min(energy.size - 1, expected + reach)
+        around = similarity(h_clean[low:high + size], piece, energy[low:high + 1])
+        first = max(0, expected - slack)
+        near = around[first - low:expected + slack + 1 - low]
+        places.append(first + int(np.argmax(near)) - i * size)
         weights.append(near.max())
+        # How far its best place stands above the others nearby: chance matches reach about 7
+        heard_around = around[around > 0]
+        standout = around.max() / heard_around.mean() if heard_around.size else 0.0
+        elsewhere.append((low + int(np.argmax(around)) - i * size, around.max(), standout))
     order = np.argsort(places)
     running = np.cumsum(np.array(weights)[order])
     exact = places[order[np.searchsorted(running, running[-1] / 2)]]
     offset_seconds = (rough_offset - window) + (exact / rate)
 
-    return offset_seconds, confidence, scores, lag, rate, peak
+    # A piece is apart when its best place is a clear one, far from the rest, and much better than here
+    min_shift = SPLIT_SECS * rate
+    apart = []  # [first sample, end sample, place]
+    for i, (away, strength, standout) in enumerate(elsewhere):
+        if not (standout >= 9 and strength > 2.5 * weights[i] and abs(away - exact) >= min_shift):
+            continue
+        if apart and apart[-1][1] == i * size and abs(apart[-1][2] - away) < min_shift:
+            apart[-1][1] = (i + 1) * size
+        else:
+            apart.append([i * size, (i + 1) * size, away])
+    apart = [(start / rate, end / rate, (rough_offset - window) + away / rate) for start, end, away in apart]
+
+    return offset_seconds, confidence, scores, lag, rate, peak, apart
 
 
 # ── Plot ──────────────────────────────────────────────────────────────────────
@@ -284,13 +318,18 @@ def process_video(video_path, audio_start_datetime):
     rate_v, rate_h, v_clean, h_clean, audio_window_min, audio_extract_duration = get_audio_segments(video_path, rough_offset)
     # plot_waveforms(v_clean, h_clean, rate_h, audio_window_min, audio_extract_duration)
 
-    offset, confidence, corr, lag, rate, peak = find_offset_filtered(
+    offset, confidence, corr, lag, rate, peak, apart = find_offset_filtered(
         v_clean, h_clean, rate_v, rough_offset, AUDIO_WINDOW
     )
     print(f"Exact offset : {offset:.3f} seconds")
     print(f"Confidence   : {confidence:.1f}x")
     if not confidence >= MIN_CONFIDENCE:
         print("WARNING: low confidence, the recording is probably out of sync in this video")
+    if apart:
+        print(f"WARNING: most of this video fits at {offset:.3f} seconds, but not all of it, so expect an echo. "
+              "The video or the recording has a gap or a jump.")
+        for start, end, other in apart:
+            print(f"  {clock(start)} to {clock(end)} of the video fits at {other:.3f} seconds")
     # plot_correlation(corr, lag, rate_v, offset, peak, rough_offset)
     merge_audio_video(video_path, AUDIO_FILE, offset)
 

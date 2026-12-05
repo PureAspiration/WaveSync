@@ -136,7 +136,8 @@ For each video file:
 3. **Filtering** — a 300 Hz high-pass Butterworth filter is applied to both clips to remove low-frequency rumble (engine noise, wind, etc.), then both are peak-normalised.
 4. **Cross-correlation** — the video audio is cut into pieces of about 10 s, and each is compared with every position in the recording. The result is divided by how loud the recording is there, so a loud stretch cannot win just by being loud. The position where the pieces together match best wins; each piece may sit up to 10 ms early or late, because the camera and recorder drift slightly.
 5. **Confidence score** — the best position's score divided by the average score is reported. Below 5× you get a warning. A wrong match can still occasionally score above that, so check the result if the start time or window may be wrong.
-6. **Merge** — `ffmpeg` combines the video with the recording, offset by the calculated value, mixing audio from both sources.
+6. **Out-of-step parts** — each piece is also compared 5 s either side of that position. If one clearly fits somewhere else, at least 100 ms away, you get a warning naming that part of the video and the offset that would suit it. It means the video or the recording has a gap or a jump, and no single offset fits all of it.
+7. **Merge** — `ffmpeg` combines the video with the recording, offset by the calculated value, mixing audio from both sources.
 
 ---
 
@@ -186,6 +187,7 @@ Each merged video is saved to `output/<original_filename>_merged.mp4`.
 | Problem | Likely cause | Fix |
 |---------|-------------|-----|
 | Low confidence score | Clip has little audio variation, or the offset window is wrong | Increase `AUDIO_WINDOW`, or verify `AUDIO_START_TIME` |
+| "Most of this video fits at ... but not all of it" | A gap or jump in the video's or the recording's audio | Check the named part. If the video has a second audio track, try a copy with only that track |
 | `exiftool` returns no date | Video has no EXIF creation metadata | Set `rough_offset` manually in `process_video()` |
 | ffmpeg merge fails | Offset is negative (recording started after video) | Check that `AUDIO_START_TIME` is correct and in UTC |
 | Waveforms look aligned but output is off | Sample rate mismatch | Both streams are resampled to 16 kHz — check `load_wav()` output |
